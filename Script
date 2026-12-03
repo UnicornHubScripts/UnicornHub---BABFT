@@ -46,6 +46,10 @@ local chestOnly  = false
 local antiAfk    = true
 local quiet      = false
 
+local webhookURL   = ""
+local webhookOn    = false
+local webhookEvery = 5
+
 ---------------------------------------------------------------------
 -- Map data
 ---------------------------------------------------------------------
@@ -127,6 +131,14 @@ local function uiBool(id, fallback)
     return fallback
 end
 
+local function uiStr(id, fallback)
+    if type(UI.GetValue) == "function" then
+        local ok, v = pcall(UI.GetValue, id)
+        if ok and type(v) == "string" then return v end
+    end
+    return fallback
+end
+
 local function setToggle(v)
     if type(UI.SetValue) == "function" then
         pcall(UI.SetValue, "uh_farm", v)
@@ -153,6 +165,8 @@ local runLog        = {}
 local runStart  = 0
 local runActive = false
 
+local lastWebhookAt = 0
+
 local status = "Idle - press START FARM"
 
 local uiFrames = 0
@@ -166,6 +180,47 @@ local function currentActive()
         return activeBase + math.max(0, now() - activeSegStart)
     end
     return activeBase
+end
+
+---------------------------------------------------------------------
+-- Discord webhook
+---------------------------------------------------------------------
+local function sendWebhook(force, note)
+    if not force and not webhookOn then return end
+
+    local url = webhookURL
+    if type(url) ~= "string" or #url < 20 then
+        if force then toast("Webhook URL is empty", 3) end
+        return
+    end
+
+    if type(httppost) ~= "function" then
+        print("[UnicornHub] httppost is not available in this Matcha build")
+        if force then toast("httppost not available", 3) end
+        return
+    end
+
+    local t = now()
+    if t - lastWebhookAt < 2 then return end
+    lastWebhookAt = t
+
+    local avg = (completedRuns > 0) and (totalRunTime / completedRuns) or 0
+    local content = string.format(
+        "Runs: %d\\nActive: %s\\nAvg run: %s",
+        runs, fmtTime(currentActive()), fmtTime(avg)
+    )
+    if note then content = content .. "\\n" .. note end
+
+    local body = '{"username":"UnicornHub - BABFT","content":"' .. content .. '"}'
+
+    task.spawn(function()
+        local ok, res = pcall(httppost, url, body, "application/json")
+        if ok then
+            print("[UnicornHub] webhook sent")
+        else
+            print("[UnicornHub] webhook error: " .. tostring(res))
+        end
+    end)
 end
 
 ---------------------------------------------------------------------
@@ -345,7 +400,7 @@ local function stepsPerTick()
 end
 
 ---------------------------------------------------------------------
--- End chest (touch the trigger spots, then reset)
+-- End chest
 ---------------------------------------------------------------------
 local function openEndChest(g)
     local endPos = endTriggerPos()
@@ -526,6 +581,13 @@ local function finishRun()
 
     table.insert(runLog, 1, { n = runs, dur = dur })
     while #runLog > 5 do table.remove(runLog) end
+
+    if webhookOn then
+        local every = math.max(1, math.floor(webhookEvery))
+        if runs > 0 and runs % every == 0 then
+            sendWebhook(false)
+        end
+    end
 end
 
 ---------------------------------------------------------------------
@@ -544,6 +606,9 @@ local function saveConfig()
         "chestonly=" .. (chestOnly and "1" or "0"),
         "antiafk=" .. (antiAfk and "1" or "0"),
         "quiet=" .. (quiet and "1" or "0"),
+        "webhook=" .. webhookURL,
+        "webhookon=" .. (webhookOn and "1" or "0"),
+        "webhookevery=" .. tostring(math.floor(webhookEvery)),
     }
 
     local ok = pcall(writefile, CFG_PATH, table.concat(lines, "\n"))
@@ -573,6 +638,12 @@ local function loadConfig()
             antiAfk = (v == "1")
         elseif k == "quiet" then
             quiet = (v == "1")
+        elseif k == "webhook" then
+            webhookURL = v
+        elseif k == "webhookon" then
+            webhookOn = (v == "1")
+        elseif k == "webhookevery" and n then
+            webhookEvery = math.min(50, math.max(1, math.floor(n)))
         end
     end
     return true
@@ -677,6 +748,9 @@ local function render(tab)
     chestOnly = uiBool("uh_chestonly", chestOnly)
     antiAfk = uiBool("uh_antiafk", antiAfk)
     quiet = uiBool("uh_quiet", quiet)
+    webhookOn = uiBool("uh_webhook_on", webhookOn)
+    webhookEvery = uiNum("uh_webhook_every", webhookEvery)
+    webhookURL = uiStr("uh_webhook", webhookURL)
 
     local shownActive = currentActive()
     local avgRun = (completedRuns > 0) and (totalRunTime / completedRuns) or 0
@@ -740,6 +814,32 @@ local function render(tab)
     st:Text("Active: " .. fmtTime(shownActive))
     st:Text("Runs: " .. tostring(runs))
     st:Text("Avg run: " .. fmtTime(avgRun))
+
+    ---------------------------------------------------------------
+    -- Right: Discord webhook
+    ---------------------------------------------------------------
+    local wh = tab:Section("Discord Webhook", "Right")
+
+    wh:InputText("uh_webhook", "Webhook URL", webhookURL, function(text)
+        webhookURL = text
+    end)
+
+    wh:Toggle("uh_webhook_on", "Send updates", webhookOn, function(s)
+        webhookOn = s
+    end)
+
+    wh:SliderInt("uh_webhook_every", "Send every N runs", 1, 50, webhookEvery, function(v)
+        webhookEvery = v
+    end)
+
+    wh:Button("Test webhook", function()
+        if webhookURL == nil or #webhookURL < 20 then
+            toast("Paste a webhook URL first", 3)
+        else
+            sendWebhook(true)
+            toast("Test sent", 2)
+        end
+    end)
 
     ---------------------------------------------------------------
     -- Right: session log
