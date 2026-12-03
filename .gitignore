@@ -1,14 +1,572 @@
-# A fast, small, safe, gradually typed embeddable scripting language derived from Lua
-#
-# https://github.com/luau-lang/luau
-# https://luau.org/
+--[[
+    UnicornHub - BABFT  [build 3]
+    -----------------------------
+    Matcha menu -> "UnicornHub - BABFT"
 
-# Code coverage
-coverage.out
 
-# Profiling
-profile.out
-profile.svg
 
-# Time trace
-trace.json
+-- Hard-kill any previous version (stops stale threads)
+if _G.BABFT_FARM then
+    local old = _G.BABFT_FARM
+    old.run = false
+    if old.cleanup then pcall(old.cleanup) end
+end
+if _G.UNICORNHUB_BABFT then
+    local old = _G.UNICORNHUB_BABFT
+    old.run = false
+    if old.cleanup then pcall(old.cleanup) end
+end
+
+if type(UI) ~= "table" or type(UI.AddTab) ~= "function" then
+    if type(notify) == "function" then
+        notify("Matcha UI library missing - update Matcha.", "UnicornHub - BABFT", 6)
+    else
+        print("[UnicornHub] Matcha UI library missing - update Matcha.")
+    end
+    return
+end
+
+local BUILD = "b3"
+local RUN = { run = true }
+_G.BABFT_FARM = RUN
+_G.UNICORNHUB_BABFT = RUN
+
+local Players   = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local LP        = Players.LocalPlayer
+
+local TAB_NAME = "UnicornHub - BABFT"
+
+---------------------------------------------------------------------
+-- Map data
+---------------------------------------------------------------------
+local STAGE_X, STAGE_Y = -51.57, 90.00
+local STAGE_Z0, STAGE_STEP = 1369.09, 770
+
+local HARD_STAGES = {}
+for i = 1, 10 do
+    HARD_STAGES[i] = Vector3.new(
+        STAGE_X, STAGE_Y, STAGE_Z0 + (i - 1) * STAGE_STEP
+    )
+end
+
+local HARD_END_TRIGGER = Vector3.new(-55.71, -358.74, 9492.36)
+
+-- Distance per teleport step
+local STEP = 3
+-- 3-stud steps per tick (higher = faster)
+local STEPS_PER_FRAME = 12
+
+local function toast(msg, dur)
+    if type(notify) == "function" then
+        pcall(notify, msg, TAB_NAME, dur or 2)
+    else
+        print("[UnicornHub] " .. msg)
+    end
+end
+
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
+local function fmtTime(s)
+    s = math.max(0, math.floor(s or 0))
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    local sec = s % 60
+    return string.format("%02d:%02d:%02d", h, m, sec)
+end
+
+local function comma(n)
+    local s = tostring(math.floor(n or 0))
+    local rev = string.reverse(s)
+    local out = string.gsub(rev, "(%d%d%d)", "%1,")
+    out = string.reverse(out)
+    out = string.gsub(out, "^,", "")
+    return out
+end
+
+local PART_CLASSES = {
+    Part = true, MeshPart = true, UnionOperation = true, NegateOperation = true,
+    TrussPart = true, WedgePart = true, CornerWedgePart = true, Seat = true,
+    SpawnLocation = true, VehicleSeat = true,
+}
+
+local function isPart(inst)
+    if PART_CLASSES[inst.ClassName] then return true end
+    local ok, r = pcall(function() return inst:IsA("BasePart") end)
+    return ok and r
+end
+
+local function getPos(part)
+    local ok, p = pcall(function() return part.Position end)
+    if ok and p and p.X then return p end
+    return nil
+end
+
+---------------------------------------------------------------------
+-- Gold reading (tracks where it was found)
+---------------------------------------------------------------------
+local goldLabel = nil
+local GOLD_NAMES = {
+    gold = true, coins = true, cash = true, money = true,
+}
+
+local function readGold()
+    if not LP then return nil end
+
+    local containers = {}
+    local ok1, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
+    if ok1 and ls then table.insert(containers, ls) end
+    table.insert(containers, LP)
+
+    for _, c in ipairs(containers) do
+        local ok, kids = pcall(function() return c:GetChildren() end)
+        if ok and kids then
+            for _, v in ipairs(kids) do
+                local lname = string.lower(v.Name)
+                if GOLD_NAMES[lname] then
+                    local okv, val = pcall(function() return v.Value end)
+                    if okv and type(val) == "number" then
+                        if c ~= LP then
+                            goldLabel = c.Name .. "." .. v.Name
+                        else
+                            goldLabel = v.Name
+                        end
+                        return val
+                    end
+                end
+            end
+        end
+    end
+
+    if ls then
+        local ok, kids = pcall(function() return ls:GetChildren() end)
+        if ok and kids then
+            for _, v in ipairs(kids) do
+                local okv, val = pcall(function() return v.Value end)
+                if okv and type(val) == "number" then
+                    goldLabel = "fallback:" .. v.Name
+                    return val
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+---------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------
+local farmOn     = false
+local farmGen    = 0
+local holdTarget = nil
+local runDelay   = 5
+
+local activeTime = 0
+local earned     = 0
+local runs       = 0
+local lastGold   = nil
+local status     = "Idle - press START FARM"
+
+local function alive(g)
+    return RUN.run and farmOn and farmGen == g
+end
+
+local function resetStats()
+    activeTime = 0
+    earned = 0
+    runs = 0
+    lastGold = readGold()
+end
+
+---------------------------------------------------------------------
+-- Movement
+---------------------------------------------------------------------
+local function teleportImmediate(target)
+    local char = LP and LP.Character
+    if not char then return end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum.Sit = false end) end
+
+    local ok = pcall(function()
+        char:PivotTo(CFrame.new(target.X, target.Y, target.Z))
+    end)
+
+    if not ok then
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then pcall(function() root.Position = target end) end
+    end
+end
+
+local function holdAt(pos, dur, g, yOff)
+    yOff = yOff or 1.5
+    holdTarget = Vector3.new(pos.X, pos.Y + yOff, pos.Z)
+    teleportImmediate(holdTarget)
+    local t0 = tick()
+    while tick() - t0 < dur do
+        if g and not alive(g) then return false end
+        wait(0.05)
+    end
+    return true
+end
+
+local function resetCharacter()
+    holdTarget = nil
+    local c = LP and LP.Character
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function() hum.Health = 0 end)
+    end
+end
+
+---------------------------------------------------------------------
+-- Position resolvers
+---------------------------------------------------------------------
+local function stagePositions()
+    local out = {}
+
+    local bs = Workspace:FindFirstChild("BoatStages")
+    local ns = bs and bs:FindFirstChild("NormalStages")
+
+    if ns then
+        for i = 1, 10 do
+            local stage = ns:FindFirstChild("CaveStage" .. i)
+                or ns:FindFirstChild("Stage" .. i)
+            if stage then
+                local dark = stage:FindFirstChild("DarknessPart")
+                local p = dark and getPos(dark)
+                if p then table.insert(out, p) end
+            end
+        end
+    end
+
+    if #out == 0 then
+        for _, p in ipairs(HARD_STAGES) do
+            table.insert(out, p)
+        end
+    end
+
+    table.sort(out, function(a, b) return a.Z < b.Z end)
+    return out
+end
+
+local function endTriggerPos()
+    local bs = Workspace:FindFirstChild("BoatStages")
+    local ns = bs and bs:FindFirstChild("NormalStages")
+
+    if ns then
+        local theEnd = ns:FindFirstChild("TheEnd")
+        if theEnd then
+            local tr = theEnd:FindFirstChild("Trigger")
+            local p = tr and getPos(tr)
+            if p then return p end
+
+            for _, d in ipairs(theEnd:GetDescendants()) do
+                if d.Name == "Trigger" and isPart(d) then
+                    local dp = getPos(d)
+                    if dp then return dp end
+                end
+            end
+        end
+    end
+
+    return HARD_END_TRIGGER
+end
+
+---------------------------------------------------------------------
+-- Start / stop
+---------------------------------------------------------------------
+local function stopFarm(reason)
+    farmOn = false
+    farmGen = farmGen + 1
+    holdTarget = nil
+    status = reason or "Stopped"
+    if reason then toast(reason, 2) end
+end
+
+local function startFarm()
+    resetStats()
+    farmOn = true
+    farmGen = farmGen + 1
+    status = "Starting..."
+    toast("Farm started", 2)
+end
+
+---------------------------------------------------------------------
+-- Open end chest (resets immediately on payout)
+---------------------------------------------------------------------
+local function openEndChest(g)
+    local endPos = endTriggerPos()
+    status = "End chest..."
+
+    local before = readGold()
+
+    local function collected()
+        local now = readGold()
+        return before ~= nil and now ~= nil and now > before
+    end
+
+    holdAt(endPos, 0.25, g, 1.5)
+    if not alive(g) then return false end
+
+    local t0 = tick()
+    while alive(g) and tick() - t0 < 3 do
+        if collected() then
+            status = "Chest collected - resetting..."
+            resetCharacter()
+            return true
+        end
+        wait(0.05)
+    end
+
+    -- Fallback: walk into the chest from the front
+    if alive(g) then
+        status = "Walking into chest..."
+        holdTarget = nil
+        teleportImmediate(Vector3.new(endPos.X, endPos.Y + 1.5, endPos.Z - 6))
+
+        local t1 = tick()
+        while alive(g) and tick() - t1 < 2.5 do
+            local c = LP and LP.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            if h then pcall(function() h:MoveTo(endPos) end) end
+
+            if collected() then
+                status = "Chest collected - resetting..."
+                resetCharacter()
+                return true
+            end
+            wait(0.05)
+        end
+    end
+
+    if alive(g) then
+        status = "Chest timeout - resetting..."
+        resetCharacter()
+    end
+
+    return false
+end
+
+---------------------------------------------------------------------
+-- Stage run
+---------------------------------------------------------------------
+local function runStages(g)
+    local positions = stagePositions()
+    if #positions == 0 then
+        stopFarm("No stage positions")
+        return false
+    end
+
+    local first = positions[1]
+    local last  = positions[#positions]
+
+    status = "Stage 1..."
+    holdAt(first, 0.3, g, 1.5)
+    if not alive(g) then return false end
+
+    local stageZs = {}
+    for i = 2, #positions do
+        table.insert(stageZs, positions[i].Z)
+    end
+
+    local total = last.Z - first.Z
+    local x, y = first.X, first.Y + 1.5
+
+    local curZ = first.Z
+    local travelled = 0
+    local si = 1
+    local perTick = STEP * STEPS_PER_FRAME
+
+    while alive(g) and travelled < total do
+        local budget = perTick
+
+        while alive(g) and budget > 0 and travelled < total do
+            local step = math.min(STEP, budget, total - travelled)
+            local nextZ = curZ + step
+
+            local stageZ = stageZs[si]
+            if stageZ and nextZ >= stageZ then
+                local toStage = stageZ - curZ
+                if toStage > 0 then
+                    travelled = travelled + toStage
+                    curZ = stageZ
+                end
+                si = si + 1
+                break
+            end
+
+            travelled = travelled + step
+            budget = budget - step
+            curZ = nextZ
+        end
+
+        holdTarget = Vector3.new(x, y, curZ)
+        teleportImmediate(holdTarget)
+
+        status = string.format("Moving %.0f / %.0f", travelled, total)
+        wait()
+    end
+
+    if not alive(g) then return false end
+
+    holdTarget = Vector3.new(x, y, last.Z)
+    teleportImmediate(holdTarget)
+    return true
+end
+
+---------------------------------------------------------------------
+-- One farm run
+---------------------------------------------------------------------
+local function farmOnce(g)
+    local char = LP and LP.Character
+    local wt = tick()
+    while alive(g) and not char and tick() - wt < 12 do
+        wait(0.25)
+        char = LP and LP.Character
+    end
+    if not alive(g) then return end
+    if not char or not char:FindFirstChild("HumanoidRootPart") then
+        status = "No character"
+        wait(0.5)
+        return
+    end
+
+    runs = runs + 1
+
+    if not runStages(g) then return end
+    if not alive(g) then return end
+
+    openEndChest(g)
+end
+
+---------------------------------------------------------------------
+-- Stats thread (no RenderStepped / no :Wait)
+---------------------------------------------------------------------
+task.spawn(function()
+    local last = tick()
+
+    while RUN.run do
+        local now = tick()
+        local dt = now - last
+        last = now
+
+        if farmOn then
+            activeTime = activeTime + dt
+
+            local g = readGold()
+            if g ~= nil then
+                if lastGold == nil then
+                    lastGold = g
+                elseif g > lastGold then
+                    earned = earned + (g - lastGold)
+                    lastGold = g
+                elseif g < lastGold then
+                    lastGold = g
+                end
+            end
+        end
+
+        if holdTarget then
+            local char = LP and LP.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then
+                pcall(function()
+                    root.Position = holdTarget
+                    root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                end)
+            end
+        end
+
+        wait(0.05)
+    end
+end)
+
+---------------------------------------------------------------------
+-- Matcha tab
+---------------------------------------------------------------------
+UI.AddTab(TAB_NAME, function(tab)
+    local farm = tab:Section("Auto Farm", "Left")
+
+    farm:Text("Status: " .. status)
+
+    farm:Button(farmOn and "STOP FARM" or "START FARM", function()
+        if farmOn then
+            stopFarm("Stopped")
+        else
+            startFarm()
+        end
+    end)
+
+    farm:Text("Mode: 3-stud steps, " .. tostring(STEPS_PER_FRAME) .. " per tick")
+    farm:Text("Speed: MAX   (build " .. BUILD .. ")")
+
+    farm:Text("Active: " .. fmtTime(activeTime))
+    farm:Text("Gold gained: +" .. comma(earned))
+    farm:Text("Runs: " .. tostring(runs))
+    farm:Text("Delay after chest: 5s")
+
+    if goldLabel then
+        farm:Text("Gold source: " .. goldLabel)
+    else
+        farm:Text("Gold source: not found yet")
+    end
+
+    local stats = tab:Section("Stats / Debug", "Right")
+    stats:Button("Print gold info", function()
+        local ok, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
+        if ok and ls then
+            print("[UnicornHub] leaderstats:")
+            for _, v in ipairs(ls:GetChildren()) do
+                local okv, val = pcall(function() return v.Value end)
+                print("  " .. v.Name .. " (" .. v.ClassName .. ") = " .. tostring(val))
+            end
+        else
+            print("[UnicornHub] no leaderstats found")
+        end
+        print("[UnicornHub] readGold() = " .. tostring(readGold())
+            .. " | source = " .. tostring(goldLabel))
+    end)
+end)
+
+---------------------------------------------------------------------
+-- Farm loop
+---------------------------------------------------------------------
+task.spawn(function()
+    while RUN.run do
+        if farmOn then
+            local g = farmGen
+            local ok, err = pcall(farmOnce, g)
+
+            if not ok and farmGen == g then
+                stopFarm("Error: " .. tostring(err))
+            end
+
+            if farmGen == g and farmOn then
+                status = "Next run in " .. tostring(runDelay) .. "s"
+                local t0 = tick()
+                while RUN.run and farmOn and farmGen == g
+                    and tick() - t0 < runDelay do
+                    wait(0.1)
+                end
+            end
+        else
+            wait(0.15)
+        end
+    end
+end)
+
+---------------------------------------------------------------------
+-- Cleanup
+---------------------------------------------------------------------
+RUN.cleanup = function()
+    RUN.run = false
+    farmOn = false
+    holdTarget = nil
+    pcall(function() UI.RemoveTab(TAB_NAME) end)
+end
+
+toast("UnicornHub - BABFT build " .. BUILD .. " loaded", 5)
+print("[UnicornHub] build " .. BUILD .. " loaded - no :Wait() calls in this script")
