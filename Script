@@ -1,16 +1,7 @@
 --[[
-    UnicornHub - BABFT  [v4]
-    ------------------------
+    UnicornHub - BABFT
+    ------------------
     Matcha menu -> "UnicornHub - BABFT"
-
-    Features:
-      - Stage walk in small TP steps (1-10 studs, default 3)
-      - Speed slider 1-100 (50 recommended)
-      - Chest-only mode, route order, end-chest-first (experimental)
-      - Stuck detection + chest retries + auto-respawn wait
-      - Stats: active time, gold gained, gold/hour, runs, chests,
-               avg run, best run, last 5 runs
-      - Anti-AFK, F keybind, config save/load, quiet mode
 ]]
 
 -- Hard-kill any previous version (stops stale threads)
@@ -34,7 +25,7 @@ if type(UI) ~= "table" or type(UI.AddTab) ~= "function" then
     return
 end
 
-local BUILD = "v4"
+local BUILD = "v5"
 local RUN = { run = true }
 _G.BABFT_FARM = RUN
 _G.UNICORNHUB_BABFT = RUN
@@ -49,9 +40,9 @@ local CFG_PATH = "unicornhub_babft.cfg"
 ---------------------------------------------------------------------
 -- Settings
 ---------------------------------------------------------------------
-local speed      = 50   -- 1..100, 50 = recommended
-local stepSize   = 3    -- studs per TP step
-local routeMode  = 0    -- 0 stages->end, 1 reverse, 2 end first
+local speed      = 50
+local stepSize   = 3
+local routeMode  = 0
 local chestOnly  = false
 local antiAfk    = true
 local quiet      = false
@@ -76,6 +67,18 @@ local HARD_END_TRIGGER = Vector3.new(-55.71, -358.74, 9492.36)
 ---------------------------------------------------------------------
 -- Helpers
 ---------------------------------------------------------------------
+local function now()
+    if type(tick) == "function" then
+        local ok, v = pcall(tick)
+        if ok and type(v) == "number" then return v end
+    end
+    if type(os) == "table" then
+        if type(os.clock) == "function" then return os.clock() end
+        if type(os.time) == "function" then return os.time() end
+    end
+    return 0
+end
+
 local function toast(msg, dur)
     if quiet then return end
     if type(notify) == "function" then
@@ -134,6 +137,12 @@ local function uiBool(id, fallback)
         if ok and type(v) == "boolean" then return v end
     end
     return fallback
+end
+
+local function setToggle(v)
+    if type(UI.SetValue) == "function" then
+        pcall(UI.SetValue, "uh_farm", v)
+    end
 end
 
 ---------------------------------------------------------------------
@@ -209,13 +218,15 @@ local runActive    = false
 
 local status = "Idle - press START FARM"
 
+local uiFrames = 0
+
 local function alive(g)
     return RUN.run and farmOn and farmGen == g
 end
 
 local function currentActive()
     if farmOn then
-        return activeBase + math.max(0, tick() - activeSegStart)
+        return activeBase + math.max(0, now() - activeSegStart)
     end
     return activeBase
 end
@@ -235,7 +246,7 @@ end
 ---------------------------------------------------------------------
 local function resetStats()
     activeBase = 0
-    activeSegStart = tick()
+    activeSegStart = now()
     earned = 0
     runs = 0
     chests = 0
@@ -250,22 +261,30 @@ end
 
 local function startFarm()
     if farmOn then return end
-    resetStats()
+
+    local ok, err = pcall(resetStats)
+    if not ok then print("[UnicornHub] resetStats error: " .. tostring(err)) end
+
     farmOn = true
     farmGen = farmGen + 1
-    activeSegStart = tick()
+    activeSegStart = now()
     status = "Starting..."
+    setToggle(true)
+    print("[UnicornHub] Farm STARTED")
     toast("Farm started", 2)
 end
 
 local function stopFarm(reason)
     if farmOn then
-        activeBase = activeBase + math.max(0, tick() - activeSegStart)
+        activeBase = activeBase + math.max(0, now() - activeSegStart)
     end
     farmOn = false
     farmGen = farmGen + 1
     holdTarget = nil
+    runActive = false
     status = reason or "Stopped"
+    setToggle(false)
+    print("[UnicornHub] Farm STOPPED: " .. tostring(status))
     if reason then toast(reason, 2) end
 end
 
@@ -297,8 +316,8 @@ local function resetCharacter()
 end
 
 local function waitForCharacter(g, timeout)
-    local t0 = tick()
-    while alive(g) and tick() - t0 < (timeout or 15) do
+    local t0 = now()
+    while alive(g) and now() - t0 < (timeout or 15) do
         local c = LP and LP.Character
         local h = c and c:FindFirstChildOfClass("Humanoid")
         local root = c and c:FindFirstChild("HumanoidRootPart")
@@ -319,15 +338,14 @@ local function holdAt(pos, dur, g, yOff)
     holdTarget = target
     teleportImmediate(target)
 
-    local t0 = tick()
+    local t0 = now()
     local lastCheck = t0
 
-    while tick() - t0 < dur do
+    while now() - t0 < dur do
         if g and not alive(g) then return false end
 
-        -- stuck detection: if we're not where we should be, re-teleport
-        if tick() - lastCheck >= 0.25 then
-            lastCheck = tick()
+        if now() - lastCheck >= 0.25 then
+            lastCheck = now()
             local char = LP and LP.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
             if root then
@@ -405,7 +423,7 @@ local function stepsPerTick()
 end
 
 ---------------------------------------------------------------------
--- End chest (retries around the trigger)
+-- End chest
 ---------------------------------------------------------------------
 local function openEndChest(g)
     local endPos = endTriggerPos()
@@ -414,8 +432,8 @@ local function openEndChest(g)
     local before = readGold()
 
     local function collected()
-        local now = readGold()
-        return before ~= nil and now ~= nil and now > before
+        local n = readGold()
+        return before ~= nil and n ~= nil and n > before
     end
 
     local attempts = {
@@ -433,8 +451,8 @@ local function openEndChest(g)
 
         if a.walk then
             holdTarget = nil
-            local t1 = tick()
-            while alive(g) and tick() - t1 < a.dur do
+            local t1 = now()
+            while alive(g) and now() - t1 < a.dur do
                 local c = LP and LP.Character
                 local h = c and c:FindFirstChildOfClass("Humanoid")
                 if h then pcall(function() h:MoveTo(endPos) end) end
@@ -443,8 +461,8 @@ local function openEndChest(g)
             end
         else
             holdTarget = target
-            local t1 = tick()
-            while alive(g) and tick() - t1 < a.dur do
+            local t1 = now()
+            while alive(g) and now() - t1 < a.dur do
                 if collected() then break end
                 wait(0.05)
             end
@@ -570,7 +588,7 @@ local function farmOnce(g)
     end
 
     runs = runs + 1
-    runStart = tick()
+    runStart = now()
     runGoldStart = readGold()
     runActive = true
 
@@ -597,7 +615,7 @@ local function finishRun()
     if not runActive then return end
     runActive = false
 
-    local dur = math.max(0, tick() - runStart)
+    local dur = math.max(0, now() - runStart)
     totalRunTime = totalRunTime + dur
     completedRuns = completedRuns + 1
 
@@ -666,7 +684,6 @@ local function loadConfig()
 end
 
 local function printGoldInfo()
-    print("[UnicornHub] build " .. BUILD)
     local ok, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
     if ok and ls then
         print("[UnicornHub] leaderstats:")
@@ -727,10 +744,55 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------
+-- Background thread: farm state sync (toggle is the source of truth)
+---------------------------------------------------------------------
+task.spawn(function()
+    while RUN.run do
+        wait(0.2)
+        local ok, want = pcall(UI.GetValue, "uh_farm")
+        if ok and type(want) == "boolean" and want ~= farmOn then
+            if want then
+                startFarm()
+            else
+                stopFarm("Stopped")
+            end
+        end
+    end
+end)
+
+---------------------------------------------------------------------
+-- Farm loop
+---------------------------------------------------------------------
+task.spawn(function()
+    while RUN.run do
+        if farmOn then
+            local g = farmGen
+            local ok, err = pcall(farmOnce, g)
+
+            finishRun()
+
+            if not ok and farmGen == g then
+                stopFarm("Error: " .. tostring(err))
+            end
+
+            if farmGen == g and farmOn then
+                status = "Next run in " .. tostring(runDelay) .. "s"
+                local t0 = now()
+                while RUN.run and farmOn and farmGen == g
+                    and now() - t0 < runDelay do
+                    wait(0.1)
+                end
+            end
+        else
+            wait(0.15)
+        end
+    end
+end)
+
+---------------------------------------------------------------------
 -- Matcha tab
 ---------------------------------------------------------------------
-UI.AddTab(TAB_NAME, function(tab)
-    -- pull current widget values
+local function render(tab)
     speed = uiNum("uh_speed", speed)
     stepSize = uiNum("uh_step", stepSize)
     routeMode = uiNum("uh_route", routeMode)
@@ -738,8 +800,6 @@ UI.AddTab(TAB_NAME, function(tab)
     antiAfk = uiBool("uh_antiafk", antiAfk)
     quiet = uiBool("uh_quiet", quiet)
     keybindOn = uiBool("uh_kb_on", keybindOn)
-
-    if farmOn then sampleGold() end
 
     local shownActive = currentActive()
     local gph = 0
@@ -763,7 +823,14 @@ UI.AddTab(TAB_NAME, function(tab)
         end
     end)
 
-    farm:Text("Speed: " .. tostring(math.floor(speed)) .. " / 100")
+    farm:Toggle("uh_farm", "Auto Farm (ON = farming)", farmOn, function(state)
+        if state and not farmOn then
+            startFarm()
+        elseif not state and farmOn then
+            stopFarm("Stopped")
+        end
+    end)
+
     farm:SliderInt("uh_speed", "Speed (1-100)", 1, 100, speed, function(v)
         speed = v
     end)
@@ -797,9 +864,6 @@ UI.AddTab(TAB_NAME, function(tab)
     end)
     farm:Keybind("uh_kb", 0x46, "toggle")
 
-    farm:Text("Recommended speed: 50")
-
-    -- keybind edge detection
     if keybindOn then
         local kv = uiBool("uh_kb", false)
         if kv ~= kbPrev then
@@ -811,7 +875,7 @@ UI.AddTab(TAB_NAME, function(tab)
             end
         end
     else
-        kbPrev = false
+        kbPrev = uiBool("uh_kb", false)
     end
 
     ---------------------------------------------------------------
@@ -828,7 +892,6 @@ UI.AddTab(TAB_NAME, function(tab)
     st:Text("Best run: +" .. comma(bestGold) .. " gold")
     st:Text("Gold now: " .. (goldNow ~= nil and comma(goldNow) or "?"))
     st:Text("Gold source: " .. (goldLabel or "not found yet"))
-    st:Text("Recommended speed: 50")
 
     ---------------------------------------------------------------
     -- Right: session log
@@ -864,34 +927,34 @@ UI.AddTab(TAB_NAME, function(tab)
         toast("Stats reset", 2)
     end)
     util:Button("Print gold info", printGoldInfo)
-    util:Text("Build " .. BUILD)
-end)
+
+    uiFrames = uiFrames + 1
+end
+
+local function mountTab()
+    pcall(function() UI.RemoveTab(TAB_NAME) end)
+    UI.AddTab(TAB_NAME, render)
+end
+
+mountTab()
 
 ---------------------------------------------------------------------
--- Farm loop
+-- Watchdog: if the tab stops redrawing, force it
 ---------------------------------------------------------------------
 task.spawn(function()
+    local last = uiFrames
+    local stuck = 0
     while RUN.run do
-        if farmOn then
-            local g = farmGen
-            local ok, err = pcall(farmOnce, g)
-
-            finishRun()
-
-            if not ok and farmGen == g then
-                stopFarm("Error: " .. tostring(err))
-            end
-
-            if farmGen == g and farmOn then
-                status = "Next run in " .. tostring(runDelay) .. "s"
-                local t0 = tick()
-                while RUN.run and farmOn and farmGen == g
-                    and tick() - t0 < runDelay do
-                    wait(0.1)
-                end
+        wait(1)
+        if uiFrames == last then
+            stuck = stuck + 1
+            if stuck >= 3 then
+                stuck = 0
+                pcall(mountTab)
             end
         else
-            wait(0.15)
+            stuck = 0
+            last = uiFrames
         end
     end
 end)
@@ -906,5 +969,5 @@ RUN.cleanup = function()
     pcall(function() UI.RemoveTab(TAB_NAME) end)
 end
 
-toast("UnicornHub - BABFT " .. BUILD .. " loaded", 5)
-print("[UnicornHub] " .. BUILD .. " loaded - no :Wait() calls")
+toast("UnicornHub - BABFT loaded", 5)
+print("[UnicornHub] loaded")
