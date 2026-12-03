@@ -45,8 +45,6 @@ local routeMode  = 0
 local chestOnly  = false
 local antiAfk    = true
 local quiet      = false
-local keybindOn  = true
-local kbPrev     = false
 
 ---------------------------------------------------------------------
 -- Map data
@@ -606,7 +604,6 @@ local function saveConfig()
         "chestonly=" .. (chestOnly and "1" or "0"),
         "antiafk=" .. (antiAfk and "1" or "0"),
         "quiet=" .. (quiet and "1" or "0"),
-        "keybind=" .. (keybindOn and "1" or "0"),
     }
 
     local ok = pcall(writefile, CFG_PATH, table.concat(lines, "\n"))
@@ -636,8 +633,6 @@ local function loadConfig()
             antiAfk = (v == "1")
         elseif k == "quiet" then
             quiet = (v == "1")
-        elseif k == "keybind" then
-            keybindOn = (v == "1")
         end
     end
     return true
@@ -742,7 +737,6 @@ local function render(tab)
     chestOnly = uiBool("uh_chestonly", chestOnly)
     antiAfk = uiBool("uh_antiafk", antiAfk)
     quiet = uiBool("uh_quiet", quiet)
-    keybindOn = uiBool("uh_kb_on", keybindOn)
 
     local shownActive = currentActive()
     local avgRun = (completedRuns > 0) and (totalRunTime / completedRuns) or 0
@@ -797,25 +791,6 @@ local function render(tab)
     farm:Toggle("uh_quiet", "Quiet notifications", quiet, function(s)
         quiet = s
     end)
-
-    farm:Toggle("uh_kb_on", "Keybind start/stop (F)", keybindOn, function(s)
-        keybindOn = s
-    end)
-    farm:Keybind("uh_kb", 0x46, "toggle")
-
-    if keybindOn then
-        local kv = uiBool("uh_kb", false)
-        if kv ~= kbPrev then
-            kbPrev = kv
-            if kv then
-                if not farmOn then startFarm() end
-            else
-                if farmOn then stopFarm("Stopped (keybind)") end
-            end
-        end
-    else
-        kbPrev = uiBool("uh_kb", false)
-    end
 
     ---------------------------------------------------------------
     -- Right: stats (time only)
