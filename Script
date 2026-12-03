@@ -25,7 +25,6 @@ if type(UI) ~= "table" or type(UI.AddTab) ~= "function" then
     return
 end
 
-local BUILD = "v5"
 local RUN = { run = true }
 _G.BABFT_FARM = RUN
 _G.UNICORNHUB_BABFT = RUN
@@ -96,15 +95,6 @@ local function fmtTime(s)
     return string.format("%02d:%02d:%02d", h, m, sec)
 end
 
-local function comma(n)
-    local s = tostring(math.floor(n or 0))
-    local rev = string.reverse(s)
-    local out = string.gsub(rev, "(%d%d%d)", "%1,")
-    out = string.reverse(out)
-    out = string.gsub(out, "^,", "")
-    return out
-end
-
 local PART_CLASSES = {
     Part = true, MeshPart = true, UnionOperation = true, NegateOperation = true,
     TrussPart = true, WedgePart = true, CornerWedgePart = true, Seat = true,
@@ -146,9 +136,8 @@ local function setToggle(v)
 end
 
 ---------------------------------------------------------------------
--- Gold reading
+-- Gold reading (internal only, used for chest detection)
 ---------------------------------------------------------------------
-local goldLabel = nil
 local GOLD_NAMES = { gold = true, coins = true, cash = true, money = true }
 
 local function readGold()
@@ -166,7 +155,6 @@ local function readGold()
                 if GOLD_NAMES[string.lower(v.Name)] then
                     local okv, val = pcall(function() return v.Value end)
                     if okv and type(val) == "number" then
-                        goldLabel = (c ~= LP) and (c.Name .. "." .. v.Name) or v.Name
                         return val
                     end
                 end
@@ -180,7 +168,6 @@ local function readGold()
             for _, v in ipairs(kids) do
                 local okv, val = pcall(function() return v.Value end)
                 if okv and type(val) == "number" then
-                    goldLabel = "fallback:" .. v.Name
                     return val
                 end
             end
@@ -201,20 +188,15 @@ local runDelay   = 5
 local activeBase     = 0
 local activeSegStart = 0
 
-local goldStart = nil
-local goldNow   = nil
-local earned    = 0
 local runs      = 0
 local chests    = 0
 
 local totalRunTime  = 0
 local completedRuns = 0
-local bestGold      = 0
 local runLog        = {}
 
-local runStart     = 0
-local runGoldStart = nil
-local runActive    = false
+local runStart  = 0
+local runActive = false
 
 local status = "Idle - press START FARM"
 
@@ -231,32 +213,18 @@ local function currentActive()
     return activeBase
 end
 
-local function sampleGold()
-    local g = readGold()
-    if g ~= nil then
-        goldNow = g
-        if goldStart == nil then goldStart = g end
-        earned = math.max(0, g - goldStart)
-    end
-    return g
-end
-
 ---------------------------------------------------------------------
 -- Start / stop / reset
 ---------------------------------------------------------------------
 local function resetStats()
     activeBase = 0
     activeSegStart = now()
-    earned = 0
     runs = 0
     chests = 0
     totalRunTime = 0
     completedRuns = 0
-    bestGold = 0
     runLog = {}
     runActive = false
-    goldStart = readGold()
-    goldNow = goldStart
 end
 
 local function startFarm()
@@ -589,7 +557,6 @@ local function farmOnce(g)
 
     runs = runs + 1
     runStart = now()
-    runGoldStart = readGold()
     runActive = true
 
     if routeMode == 2 then
@@ -619,14 +586,7 @@ local function finishRun()
     totalRunTime = totalRunTime + dur
     completedRuns = completedRuns + 1
 
-    local g = readGold()
-    local gained = 0
-    if g ~= nil and runGoldStart ~= nil then
-        gained = math.max(0, g - runGoldStart)
-    end
-    if gained > bestGold then bestGold = gained end
-
-    table.insert(runLog, 1, { n = runs, dur = dur, gold = gained })
+    table.insert(runLog, 1, { n = runs, dur = dur })
     while #runLog > 5 do table.remove(runLog) end
 end
 
@@ -683,30 +643,13 @@ local function loadConfig()
     return true
 end
 
-local function printGoldInfo()
-    local ok, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
-    if ok and ls then
-        print("[UnicornHub] leaderstats:")
-        for _, v in ipairs(ls:GetChildren()) do
-            local okv, val = pcall(function() return v.Value end)
-            print("  " .. v.Name .. " (" .. v.ClassName .. ") = " .. tostring(val))
-        end
-    else
-        print("[UnicornHub] no leaderstats found")
-    end
-    print("[UnicornHub] readGold() = " .. tostring(readGold())
-        .. " | source = " .. tostring(goldLabel))
-end
-
 loadConfig()
 
 ---------------------------------------------------------------------
--- Background thread: pin + gold sampling
+-- Background thread: pin
 ---------------------------------------------------------------------
 task.spawn(function()
     while RUN.run do
-        if farmOn then sampleGold() end
-
         if holdTarget then
             local char = LP and LP.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -802,10 +745,6 @@ local function render(tab)
     keybindOn = uiBool("uh_kb_on", keybindOn)
 
     local shownActive = currentActive()
-    local gph = 0
-    if shownActive > 1 and earned > 0 then
-        gph = math.floor(earned / (shownActive / 3600))
-    end
     local avgRun = (completedRuns > 0) and (totalRunTime / completedRuns) or 0
 
     ---------------------------------------------------------------
@@ -879,19 +818,14 @@ local function render(tab)
     end
 
     ---------------------------------------------------------------
-    -- Right: stats
+    -- Right: stats (time only)
     ---------------------------------------------------------------
     local st = tab:Section("Stats", "Right")
 
     st:Text("Active: " .. fmtTime(shownActive))
-    st:Text("Gold gained: +" .. comma(earned))
-    st:Text("Gold/hour: +" .. comma(gph))
     st:Text("Runs: " .. tostring(runs))
     st:Text("Chests opened: " .. tostring(chests))
     st:Text("Avg run: " .. fmtTime(avgRun))
-    st:Text("Best run: +" .. comma(bestGold) .. " gold")
-    st:Text("Gold now: " .. (goldNow ~= nil and comma(goldNow) or "?"))
-    st:Text("Gold source: " .. (goldLabel or "not found yet"))
 
     ---------------------------------------------------------------
     -- Right: session log
@@ -902,10 +836,7 @@ local function render(tab)
         lg:Text("No runs yet")
     else
         for _, e in ipairs(runLog) do
-            lg:Text(string.format(
-                "#%d  %s  +%s gold",
-                e.n, fmtTime(e.dur), comma(e.gold)
-            ))
+            lg:Text(string.format("#%d  %s", e.n, fmtTime(e.dur)))
         end
     end
 
@@ -926,7 +857,6 @@ local function render(tab)
         resetStats()
         toast("Stats reset", 2)
     end)
-    util:Button("Print gold info", printGoldInfo)
 
     uiFrames = uiFrames + 1
 end
