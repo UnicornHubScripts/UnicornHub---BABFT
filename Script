@@ -2,8 +2,9 @@
     UnicornHub - BABFT  [build 3]
     -----------------------------
     Matcha menu -> "UnicornHub - BABFT"
+]]
 
-
+-- Hard-kill any previous version
 
 -- Hard-kill any previous version (stops stale threads)
 if _G.BABFT_FARM then
