@@ -1,18 +1,16 @@
 --[[
-    UnicornHub - BABFT  [build 3]
-    -----------------------------
+    UnicornHub - BABFT  [v4]
+    ------------------------
     Matcha menu -> "UnicornHub - BABFT"
 
-    Route:
-      1. Teleport to stage 1
-      2. Move forward in 3-stud steps (12 per tick) and stop exactly
-         on every stage boundary
-      3. At stage 10, teleport to TheEnd.Trigger and open the chest
-      4. Reset character the moment the chest pays out
-      5. Wait 5 seconds, then loop again
-
-    NOTE: This build contains NO :Wait() calls. If you still see
-    "Matcha:364 ... Wait", you are running an older copy.
+    Features:
+      - Stage walk in small TP steps (1-10 studs, default 3)
+      - Speed slider 1-100 (50 recommended)
+      - Chest-only mode, route order, end-chest-first (experimental)
+      - Stuck detection + chest retries + auto-respawn wait
+      - Stats: active time, gold gained, gold/hour, runs, chests,
+               avg run, best run, last 5 runs
+      - Anti-AFK, F keybind, config save/load, quiet mode
 ]]
 
 -- Hard-kill any previous version (stops stale threads)
@@ -36,7 +34,7 @@ if type(UI) ~= "table" or type(UI.AddTab) ~= "function" then
     return
 end
 
-local BUILD = "b3"
+local BUILD = "v4"
 local RUN = { run = true }
 _G.BABFT_FARM = RUN
 _G.UNICORNHUB_BABFT = RUN
@@ -46,6 +44,19 @@ local Workspace = game:GetService("Workspace")
 local LP        = Players.LocalPlayer
 
 local TAB_NAME = "UnicornHub - BABFT"
+local CFG_PATH = "unicornhub_babft.cfg"
+
+---------------------------------------------------------------------
+-- Settings
+---------------------------------------------------------------------
+local speed      = 50   -- 1..100, 50 = recommended
+local stepSize   = 3    -- studs per TP step
+local routeMode  = 0    -- 0 stages->end, 1 reverse, 2 end first
+local chestOnly  = false
+local antiAfk    = true
+local quiet      = false
+local keybindOn  = true
+local kbPrev     = false
 
 ---------------------------------------------------------------------
 -- Map data
@@ -62,12 +73,11 @@ end
 
 local HARD_END_TRIGGER = Vector3.new(-55.71, -358.74, 9492.36)
 
--- Distance per teleport step
-local STEP = 3
--- 3-stud steps per tick (higher = faster)
-local STEPS_PER_FRAME = 12
-
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
 local function toast(msg, dur)
+    if quiet then return end
     if type(notify) == "function" then
         pcall(notify, msg, TAB_NAME, dur or 2)
     else
@@ -75,9 +85,6 @@ local function toast(msg, dur)
     end
 end
 
----------------------------------------------------------------------
--- Helpers
----------------------------------------------------------------------
 local function fmtTime(s)
     s = math.max(0, math.floor(s or 0))
     local h = math.floor(s / 3600)
@@ -113,13 +120,27 @@ local function getPos(part)
     return nil
 end
 
+local function uiNum(id, fallback)
+    if type(UI.GetValue) == "function" then
+        local ok, v = pcall(UI.GetValue, id)
+        if ok and type(v) == "number" then return v end
+    end
+    return fallback
+end
+
+local function uiBool(id, fallback)
+    if type(UI.GetValue) == "function" then
+        local ok, v = pcall(UI.GetValue, id)
+        if ok and type(v) == "boolean" then return v end
+    end
+    return fallback
+end
+
 ---------------------------------------------------------------------
--- Gold reading (tracks where it was found)
+-- Gold reading
 ---------------------------------------------------------------------
 local goldLabel = nil
-local GOLD_NAMES = {
-    gold = true, coins = true, cash = true, money = true,
-}
+local GOLD_NAMES = { gold = true, coins = true, cash = true, money = true }
 
 local function readGold()
     if not LP then return nil end
@@ -133,15 +154,10 @@ local function readGold()
         local ok, kids = pcall(function() return c:GetChildren() end)
         if ok and kids then
             for _, v in ipairs(kids) do
-                local lname = string.lower(v.Name)
-                if GOLD_NAMES[lname] then
+                if GOLD_NAMES[string.lower(v.Name)] then
                     local okv, val = pcall(function() return v.Value end)
                     if okv and type(val) == "number" then
-                        if c ~= LP then
-                            goldLabel = c.Name .. "." .. v.Name
-                        else
-                            goldLabel = v.Name
-                        end
+                        goldLabel = (c ~= LP) and (c.Name .. "." .. v.Name) or v.Name
                         return val
                     end
                 end
@@ -166,28 +182,91 @@ local function readGold()
 end
 
 ---------------------------------------------------------------------
--- State
+-- State + stats
 ---------------------------------------------------------------------
 local farmOn     = false
 local farmGen    = 0
 local holdTarget = nil
 local runDelay   = 5
 
-local activeTime = 0
-local earned     = 0
-local runs       = 0
-local lastGold   = nil
-local status     = "Idle - press START FARM"
+local activeBase     = 0
+local activeSegStart = 0
+
+local goldStart = nil
+local goldNow   = nil
+local earned    = 0
+local runs      = 0
+local chests    = 0
+
+local totalRunTime  = 0
+local completedRuns = 0
+local bestGold      = 0
+local runLog        = {}
+
+local runStart     = 0
+local runGoldStart = nil
+local runActive    = false
+
+local status = "Idle - press START FARM"
 
 local function alive(g)
     return RUN.run and farmOn and farmGen == g
 end
 
+local function currentActive()
+    if farmOn then
+        return activeBase + math.max(0, tick() - activeSegStart)
+    end
+    return activeBase
+end
+
+local function sampleGold()
+    local g = readGold()
+    if g ~= nil then
+        goldNow = g
+        if goldStart == nil then goldStart = g end
+        earned = math.max(0, g - goldStart)
+    end
+    return g
+end
+
+---------------------------------------------------------------------
+-- Start / stop / reset
+---------------------------------------------------------------------
 local function resetStats()
-    activeTime = 0
+    activeBase = 0
+    activeSegStart = tick()
     earned = 0
     runs = 0
-    lastGold = readGold()
+    chests = 0
+    totalRunTime = 0
+    completedRuns = 0
+    bestGold = 0
+    runLog = {}
+    runActive = false
+    goldStart = readGold()
+    goldNow = goldStart
+end
+
+local function startFarm()
+    if farmOn then return end
+    resetStats()
+    farmOn = true
+    farmGen = farmGen + 1
+    activeSegStart = tick()
+    status = "Starting..."
+    toast("Farm started", 2)
+end
+
+local function stopFarm(reason)
+    if farmOn then
+        activeBase = activeBase + math.max(0, tick() - activeSegStart)
+    end
+    farmOn = false
+    farmGen = farmGen + 1
+    holdTarget = nil
+    status = reason or "Stopped"
+    if reason then toast(reason, 2) end
 end
 
 ---------------------------------------------------------------------
@@ -210,25 +289,58 @@ local function teleportImmediate(target)
     end
 end
 
-local function holdAt(pos, dur, g, yOff)
-    yOff = yOff or 1.5
-    holdTarget = Vector3.new(pos.X, pos.Y + yOff, pos.Z)
-    teleportImmediate(holdTarget)
-    local t0 = tick()
-    while tick() - t0 < dur do
-        if g and not alive(g) then return false end
-        wait(0.05)
-    end
-    return true
-end
-
 local function resetCharacter()
     holdTarget = nil
     local c = LP and LP.Character
     local hum = c and c:FindFirstChildOfClass("Humanoid")
-    if hum then
-        pcall(function() hum.Health = 0 end)
+    if hum then pcall(function() hum.Health = 0 end) end
+end
+
+local function waitForCharacter(g, timeout)
+    local t0 = tick()
+    while alive(g) and tick() - t0 < (timeout or 15) do
+        local c = LP and LP.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        local root = c and c:FindFirstChild("HumanoidRootPart")
+        if c and h and root then
+            local ok, hp = pcall(function() return h.Health end)
+            if ok and type(hp) == "number" and hp > 0 then
+                return c
+            end
+        end
+        wait(0.2)
     end
+    return nil
+end
+
+local function holdAt(pos, dur, g, yOff)
+    yOff = yOff or 1.5
+    local target = Vector3.new(pos.X, pos.Y + yOff, pos.Z)
+    holdTarget = target
+    teleportImmediate(target)
+
+    local t0 = tick()
+    local lastCheck = t0
+
+    while tick() - t0 < dur do
+        if g and not alive(g) then return false end
+
+        -- stuck detection: if we're not where we should be, re-teleport
+        if tick() - lastCheck >= 0.25 then
+            lastCheck = tick()
+            local char = LP and LP.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then
+                local ok, p = pcall(function() return root.Position end)
+                if ok and p and (p - target).Magnitude > 15 then
+                    teleportImmediate(target)
+                end
+            end
+        end
+
+        wait(0.05)
+    end
+    return true
 end
 
 ---------------------------------------------------------------------
@@ -286,26 +398,14 @@ local function endTriggerPos()
 end
 
 ---------------------------------------------------------------------
--- Start / stop
+-- Speed
 ---------------------------------------------------------------------
-local function stopFarm(reason)
-    farmOn = false
-    farmGen = farmGen + 1
-    holdTarget = nil
-    status = reason or "Stopped"
-    if reason then toast(reason, 2) end
-end
-
-local function startFarm()
-    resetStats()
-    farmOn = true
-    farmGen = farmGen + 1
-    status = "Starting..."
-    toast("Farm started", 2)
+local function stepsPerTick()
+    return math.max(1, math.floor(speed * 0.3 + 0.5))
 end
 
 ---------------------------------------------------------------------
--- Open end chest (resets immediately on payout)
+-- End chest (retries around the trigger)
 ---------------------------------------------------------------------
 local function openEndChest(g)
     local endPos = endTriggerPos()
@@ -318,37 +418,43 @@ local function openEndChest(g)
         return before ~= nil and now ~= nil and now > before
     end
 
-    holdAt(endPos, 0.25, g, 1.5)
-    if not alive(g) then return false end
+    local attempts = {
+        { off = Vector3.new(0, 1.5, 0),   walk = false, dur = 1.0 },
+        { off = Vector3.new(0, 1.5, -6),  walk = true,  dur = 1.3 },
+        { off = Vector3.new(-6, 1.5, 0),  walk = true,  dur = 1.3 },
+        { off = Vector3.new(6, 1.5, 0),   walk = true,  dur = 1.3 },
+    }
 
-    local t0 = tick()
-    while alive(g) and tick() - t0 < 3 do
+    for _, a in ipairs(attempts) do
+        if not alive(g) then return false end
+
+        local target = endPos + a.off
+        teleportImmediate(target)
+
+        if a.walk then
+            holdTarget = nil
+            local t1 = tick()
+            while alive(g) and tick() - t1 < a.dur do
+                local c = LP and LP.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                if h then pcall(function() h:MoveTo(endPos) end) end
+                if collected() then break end
+                wait(0.05)
+            end
+        else
+            holdTarget = target
+            local t1 = tick()
+            while alive(g) and tick() - t1 < a.dur do
+                if collected() then break end
+                wait(0.05)
+            end
+        end
+
         if collected() then
+            chests = chests + 1
             status = "Chest collected - resetting..."
             resetCharacter()
             return true
-        end
-        wait(0.05)
-    end
-
-    -- Fallback: walk into the chest from the front
-    if alive(g) then
-        status = "Walking into chest..."
-        holdTarget = nil
-        teleportImmediate(Vector3.new(endPos.X, endPos.Y + 1.5, endPos.Z - 6))
-
-        local t1 = tick()
-        while alive(g) and tick() - t1 < 2.5 do
-            local c = LP and LP.Character
-            local h = c and c:FindFirstChildOfClass("Humanoid")
-            if h then pcall(function() h:MoveTo(endPos) end) end
-
-            if collected() then
-                status = "Chest collected - resetting..."
-                resetCharacter()
-                return true
-            end
-            wait(0.05)
         end
     end
 
@@ -356,12 +462,11 @@ local function openEndChest(g)
         status = "Chest timeout - resetting..."
         resetCharacter()
     end
-
     return false
 end
 
 ---------------------------------------------------------------------
--- Stage run
+-- Stage runs
 ---------------------------------------------------------------------
 local function runStages(g)
     local positions = stagePositions()
@@ -370,50 +475,54 @@ local function runStages(g)
         return false
     end
 
+    if routeMode == 1 then
+        local rev = {}
+        for i = #positions, 1, -1 do rev[#rev + 1] = positions[i] end
+        positions = rev
+    end
+
     local first = positions[1]
     local last  = positions[#positions]
 
     status = "Stage 1..."
-    holdAt(first, 0.3, g, 1.5)
-    if not alive(g) then return false end
+    if not holdAt(first, 0.3, g, 1.5) then return false end
 
-    local stageZs = {}
+    local dir = (last.Z >= first.Z) and 1 or -1
+    local total = math.abs(last.Z - first.Z)
+
+    local boundaries = {}
     for i = 2, #positions do
-        table.insert(stageZs, positions[i].Z)
+        boundaries[#boundaries + 1] = math.abs(positions[i].Z - first.Z)
     end
+    table.sort(boundaries)
 
-    local total = last.Z - first.Z
     local x, y = first.X, first.Y + 1.5
+    local step = math.max(1, math.floor(stepSize + 0.5))
+    local perTick = stepsPerTick() * step
 
-    local curZ = first.Z
     local travelled = 0
     local si = 1
-    local perTick = STEP * STEPS_PER_FRAME
 
     while alive(g) and travelled < total do
         local budget = perTick
 
         while alive(g) and budget > 0 and travelled < total do
-            local step = math.min(STEP, budget, total - travelled)
-            local nextZ = curZ + step
+            local move = math.min(step, budget, total - travelled)
+            local nextT = travelled + move
+            local b = boundaries[si]
 
-            local stageZ = stageZs[si]
-            if stageZ and nextZ >= stageZ then
-                local toStage = stageZ - curZ
-                if toStage > 0 then
-                    travelled = travelled + toStage
-                    curZ = stageZ
-                end
+            if b and nextT >= b then
+                travelled = b
                 si = si + 1
                 break
             end
 
-            travelled = travelled + step
-            budget = budget - step
-            curZ = nextZ
+            travelled = nextT
+            budget = budget - move
         end
 
-        holdTarget = Vector3.new(x, y, curZ)
+        local z = first.Z + dir * travelled
+        holdTarget = Vector3.new(x, y, z)
         teleportImmediate(holdTarget)
 
         status = string.format("Moving %.0f / %.0f", travelled, total)
@@ -427,57 +536,159 @@ local function runStages(g)
     return true
 end
 
+local function runChestOnly(g)
+    local positions = stagePositions()
+    if #positions == 0 then
+        stopFarm("No stage positions")
+        return false
+    end
+
+    if routeMode == 1 then
+        local rev = {}
+        for i = #positions, 1, -1 do rev[#rev + 1] = positions[i] end
+        positions = rev
+    end
+
+    for i, pos in ipairs(positions) do
+        if not alive(g) then return false end
+        status = "Stage " .. tostring(i) .. "/" .. tostring(#positions)
+        if not holdAt(pos, 0.08, g, 1.5) then return false end
+    end
+    return true
+end
+
 ---------------------------------------------------------------------
 -- One farm run
 ---------------------------------------------------------------------
 local function farmOnce(g)
-    local char = LP and LP.Character
-    local wt = tick()
-    while alive(g) and not char and tick() - wt < 12 do
-        wait(0.25)
-        char = LP and LP.Character
-    end
-    if not alive(g) then return end
-    if not char or not char:FindFirstChild("HumanoidRootPart") then
-        status = "No character"
-        wait(0.5)
+    if not waitForCharacter(g, 15) then
+        if alive(g) then
+            status = "No character - waiting..."
+            wait(1)
+        end
         return
     end
 
     runs = runs + 1
+    runStart = tick()
+    runGoldStart = readGold()
+    runActive = true
 
-    if not runStages(g) then return end
-    if not alive(g) then return end
+    if routeMode == 2 then
+        status = "End chest first..."
+        openEndChest(g)
+        if not alive(g) then return end
+        if not waitForCharacter(g, 15) then return end
+    end
+
+    local ok
+    if chestOnly then
+        ok = runChestOnly(g)
+    else
+        ok = runStages(g)
+    end
+
+    if not ok or not alive(g) then return end
 
     openEndChest(g)
 end
 
+local function finishRun()
+    if not runActive then return end
+    runActive = false
+
+    local dur = math.max(0, tick() - runStart)
+    totalRunTime = totalRunTime + dur
+    completedRuns = completedRuns + 1
+
+    local g = readGold()
+    local gained = 0
+    if g ~= nil and runGoldStart ~= nil then
+        gained = math.max(0, g - runGoldStart)
+    end
+    if gained > bestGold then bestGold = gained end
+
+    table.insert(runLog, 1, { n = runs, dur = dur, gold = gained })
+    while #runLog > 5 do table.remove(runLog) end
+end
+
 ---------------------------------------------------------------------
--- Stats thread (no RenderStepped / no :Wait)
+-- Config
+---------------------------------------------------------------------
+local function saveConfig()
+    if type(writefile) ~= "function" then
+        toast("writefile not available", 3)
+        return
+    end
+
+    local lines = {
+        "speed=" .. tostring(math.floor(speed)),
+        "step=" .. tostring(math.floor(stepSize)),
+        "route=" .. tostring(math.floor(routeMode)),
+        "chestonly=" .. (chestOnly and "1" or "0"),
+        "antiafk=" .. (antiAfk and "1" or "0"),
+        "quiet=" .. (quiet and "1" or "0"),
+        "keybind=" .. (keybindOn and "1" or "0"),
+    }
+
+    local ok = pcall(writefile, CFG_PATH, table.concat(lines, "\n"))
+    toast(ok and "Config saved" or "Config save failed", 2)
+end
+
+local function loadConfig()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return false end
+
+    local okE, exists = pcall(isfile, CFG_PATH)
+    if not okE or not exists then return false end
+
+    local okR, raw = pcall(readfile, CFG_PATH)
+    if not okR or type(raw) ~= "string" then return false end
+
+    for k, v in string.gmatch(raw, "([%w_]+)=([^\r\n]+)") do
+        local n = tonumber(v)
+        if k == "speed" and n then
+            speed = math.min(100, math.max(1, math.floor(n)))
+        elseif k == "step" and n then
+            stepSize = math.min(10, math.max(1, math.floor(n)))
+        elseif k == "route" and n then
+            routeMode = math.min(2, math.max(0, math.floor(n)))
+        elseif k == "chestonly" then
+            chestOnly = (v == "1")
+        elseif k == "antiafk" then
+            antiAfk = (v == "1")
+        elseif k == "quiet" then
+            quiet = (v == "1")
+        elseif k == "keybind" then
+            keybindOn = (v == "1")
+        end
+    end
+    return true
+end
+
+local function printGoldInfo()
+    print("[UnicornHub] build " .. BUILD)
+    local ok, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
+    if ok and ls then
+        print("[UnicornHub] leaderstats:")
+        for _, v in ipairs(ls:GetChildren()) do
+            local okv, val = pcall(function() return v.Value end)
+            print("  " .. v.Name .. " (" .. v.ClassName .. ") = " .. tostring(val))
+        end
+    else
+        print("[UnicornHub] no leaderstats found")
+    end
+    print("[UnicornHub] readGold() = " .. tostring(readGold())
+        .. " | source = " .. tostring(goldLabel))
+end
+
+loadConfig()
+
+---------------------------------------------------------------------
+-- Background thread: pin + gold sampling
 ---------------------------------------------------------------------
 task.spawn(function()
-    local last = tick()
-
     while RUN.run do
-        local now = tick()
-        local dt = now - last
-        last = now
-
-        if farmOn then
-            activeTime = activeTime + dt
-
-            local g = readGold()
-            if g ~= nil then
-                if lastGold == nil then
-                    lastGold = g
-                elseif g > lastGold then
-                    earned = earned + (g - lastGold)
-                    lastGold = g
-                elseif g < lastGold then
-                    lastGold = g
-                end
-            end
-        end
+        if farmOn then sampleGold() end
 
         if holdTarget then
             local char = LP and LP.Character
@@ -495,9 +706,51 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------
+-- Background thread: anti-AFK
+---------------------------------------------------------------------
+task.spawn(function()
+    while RUN.run do
+        wait(30)
+        if antiAfk and RUN.run then
+            local active = true
+            if type(isrbxactive) == "function" then
+                local ok, r = pcall(isrbxactive)
+                active = ok and r
+            end
+            if active and type(mousemoverel) == "function" then
+                pcall(mousemoverel, 1, 0)
+                wait(0.05)
+                pcall(mousemoverel, -1, 0)
+            end
+        end
+    end
+end)
+
+---------------------------------------------------------------------
 -- Matcha tab
 ---------------------------------------------------------------------
 UI.AddTab(TAB_NAME, function(tab)
+    -- pull current widget values
+    speed = uiNum("uh_speed", speed)
+    stepSize = uiNum("uh_step", stepSize)
+    routeMode = uiNum("uh_route", routeMode)
+    chestOnly = uiBool("uh_chestonly", chestOnly)
+    antiAfk = uiBool("uh_antiafk", antiAfk)
+    quiet = uiBool("uh_quiet", quiet)
+    keybindOn = uiBool("uh_kb_on", keybindOn)
+
+    if farmOn then sampleGold() end
+
+    local shownActive = currentActive()
+    local gph = 0
+    if shownActive > 1 and earned > 0 then
+        gph = math.floor(earned / (shownActive / 3600))
+    end
+    local avgRun = (completedRuns > 0) and (totalRunTime / completedRuns) or 0
+
+    ---------------------------------------------------------------
+    -- Left: controls
+    ---------------------------------------------------------------
     local farm = tab:Section("Auto Farm", "Left")
 
     farm:Text("Status: " .. status)
@@ -510,35 +763,108 @@ UI.AddTab(TAB_NAME, function(tab)
         end
     end)
 
-    farm:Text("Mode: 3-stud steps, " .. tostring(STEPS_PER_FRAME) .. " per tick")
-    farm:Text("Speed: MAX   (build " .. BUILD .. ")")
+    farm:Text("Speed: " .. tostring(math.floor(speed)) .. " / 100")
+    farm:SliderInt("uh_speed", "Speed (1-100)", 1, 100, speed, function(v)
+        speed = v
+    end)
 
-    farm:Text("Active: " .. fmtTime(activeTime))
-    farm:Text("Gold gained: +" .. comma(earned))
-    farm:Text("Runs: " .. tostring(runs))
-    farm:Text("Delay after chest: 5s")
+    farm:SliderInt("uh_step", "Studs per step", 1, 10, stepSize, function(v)
+        stepSize = v
+    end)
 
-    if goldLabel then
-        farm:Text("Gold source: " .. goldLabel)
+    farm:Combo("uh_route", "Route", {
+        "Stages -> End",
+        "Reverse stages (10 -> 1)",
+        "End chest first",
+    }, routeMode, function(idx)
+        routeMode = idx
+    end)
+
+    farm:Toggle("uh_chestonly", "Chest-only mode (skip stages)", chestOnly, function(s)
+        chestOnly = s
+    end)
+
+    farm:Toggle("uh_antiafk", "Anti-AFK", antiAfk, function(s)
+        antiAfk = s
+    end)
+
+    farm:Toggle("uh_quiet", "Quiet notifications", quiet, function(s)
+        quiet = s
+    end)
+
+    farm:Toggle("uh_kb_on", "Keybind start/stop (F)", keybindOn, function(s)
+        keybindOn = s
+    end)
+    farm:Keybind("uh_kb", 0x46, "toggle")
+
+    farm:Text("Recommended speed: 50")
+
+    -- keybind edge detection
+    if keybindOn then
+        local kv = uiBool("uh_kb", false)
+        if kv ~= kbPrev then
+            kbPrev = kv
+            if kv then
+                if not farmOn then startFarm() end
+            else
+                if farmOn then stopFarm("Stopped (keybind)") end
+            end
+        end
     else
-        farm:Text("Gold source: not found yet")
+        kbPrev = false
     end
 
-    local stats = tab:Section("Stats / Debug", "Right")
-    stats:Button("Print gold info", function()
-        local ok, ls = pcall(function() return LP:FindFirstChild("leaderstats") end)
-        if ok and ls then
-            print("[UnicornHub] leaderstats:")
-            for _, v in ipairs(ls:GetChildren()) do
-                local okv, val = pcall(function() return v.Value end)
-                print("  " .. v.Name .. " (" .. v.ClassName .. ") = " .. tostring(val))
-            end
-        else
-            print("[UnicornHub] no leaderstats found")
+    ---------------------------------------------------------------
+    -- Right: stats
+    ---------------------------------------------------------------
+    local st = tab:Section("Stats", "Right")
+
+    st:Text("Active: " .. fmtTime(shownActive))
+    st:Text("Gold gained: +" .. comma(earned))
+    st:Text("Gold/hour: +" .. comma(gph))
+    st:Text("Runs: " .. tostring(runs))
+    st:Text("Chests opened: " .. tostring(chests))
+    st:Text("Avg run: " .. fmtTime(avgRun))
+    st:Text("Best run: +" .. comma(bestGold) .. " gold")
+    st:Text("Gold now: " .. (goldNow ~= nil and comma(goldNow) or "?"))
+    st:Text("Gold source: " .. (goldLabel or "not found yet"))
+    st:Text("Recommended speed: 50")
+
+    ---------------------------------------------------------------
+    -- Right: session log
+    ---------------------------------------------------------------
+    local lg = tab:Section("Session Log", "Right")
+
+    if #runLog == 0 then
+        lg:Text("No runs yet")
+    else
+        for _, e in ipairs(runLog) do
+            lg:Text(string.format(
+                "#%d  %s  +%s gold",
+                e.n, fmtTime(e.dur), comma(e.gold)
+            ))
         end
-        print("[UnicornHub] readGold() = " .. tostring(readGold())
-            .. " | source = " .. tostring(goldLabel))
+    end
+
+    ---------------------------------------------------------------
+    -- Right: utility
+    ---------------------------------------------------------------
+    local util = tab:Section("Utility", "Right")
+
+    util:Button("Save config", saveConfig)
+    util:Button("Load config", function()
+        if loadConfig() then
+            toast("Config loaded", 2)
+        else
+            toast("No config found", 3)
+        end
     end)
+    util:Button("Reset stats", function()
+        resetStats()
+        toast("Stats reset", 2)
+    end)
+    util:Button("Print gold info", printGoldInfo)
+    util:Text("Build " .. BUILD)
 end)
 
 ---------------------------------------------------------------------
@@ -549,6 +875,8 @@ task.spawn(function()
         if farmOn then
             local g = farmGen
             local ok, err = pcall(farmOnce, g)
+
+            finishRun()
 
             if not ok and farmGen == g then
                 stopFarm("Error: " .. tostring(err))
@@ -578,5 +906,5 @@ RUN.cleanup = function()
     pcall(function() UI.RemoveTab(TAB_NAME) end)
 end
 
-toast("UnicornHub - BABFT build " .. BUILD .. " loaded", 5)
-print("[UnicornHub] build " .. BUILD .. " loaded - no :Wait() calls in this script")
+toast("UnicornHub - BABFT " .. BUILD .. " loaded", 5)
+print("[UnicornHub] " .. BUILD .. " loaded - no :Wait() calls")
