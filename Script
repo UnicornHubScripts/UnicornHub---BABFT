@@ -2,9 +2,18 @@
     UnicornHub - BABFT  [build 3]
     -----------------------------
     Matcha menu -> "UnicornHub - BABFT"
-]]
 
--- Hard-kill any previous version
+    Route:
+      1. Teleport to stage 1
+      2. Move forward in 3-stud steps (12 per tick) and stop exactly
+         on every stage boundary
+      3. At stage 10, teleport to TheEnd.Trigger and open the chest
+      4. Reset character the moment the chest pays out
+      5. Wait 5 seconds, then loop again
+
+    NOTE: This build contains NO :Wait() calls. If you still see
+    "Matcha:364 ... Wait", you are running an older copy.
+]]
 
 -- Hard-kill any previous version (stops stale threads)
 if _G.BABFT_FARM then
